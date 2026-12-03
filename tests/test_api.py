@@ -159,4 +159,8 @@ def test_admin_reset_requires_confirm(client: TestClient):
     r = client.post("/api/admin/reset", json={"confirm": True})
     assert r.status_code == 200 and r.json()["reset"] is True
     cl = client.get("/api/checklist").json()
-    assert cl["summary"]["pieces_total"] == 5
+    # 基线 5 件 P-01..P-05（均原位）+ 排车演示 9 件 D-01..D-09（已拆完）= 14
+    assert cl["summary"]["pieces_total"] == 14
+    assert cl["summary"]["claimable_pieces"] == 5
+    # 重置后排车车辆种子也恢复为 3 辆
+    assert len(client.get("/api/trucks").json()["trucks"]) == 3

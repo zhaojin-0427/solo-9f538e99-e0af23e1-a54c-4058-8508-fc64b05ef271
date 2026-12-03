@@ -12,17 +12,22 @@ from typing import Any
 from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.responses import HTMLResponse
 
-from . import __version__, config, services
+from . import __version__, config, dispatch, services
 from .db import Database
 from .errors import APIError, register_exception_handlers
 from .schemas import (
     CancelIn,
     ClaimIn,
+    DispatchConfirmIn,
+    DispatchCreateIn,
     OrderCancelIn,
     OrderReportIn,
     PieceIn,
     ResetIn,
     StandIn,
+    DispatchTruckConfirmIn,
+    TruckConfirmNoteIn,
+    TruckIn,
     WorkerNoteIn,
 )
 from .seed import seed_demo
@@ -78,12 +83,13 @@ DASHBOARD_HTML = """<!doctype html>
 <body>
 <header>
   <h1>撤展开工单服务 · 单场撤展台账</h1>
-  <div class="sub">支架-展品独立承托关系 · 并发领单核对 · 当前单号报完/撤单 · 单快照开拆清单</div>
+  <div class="sub">支架-展品独立承托关系 · 并发领单核对 · 当前单号报完/撤单 · 单快照开拆清单 · 排车优化与装车口整车确认</div>
   <div style="margin-top:8px">
     <a href="/docs" target="_blank">📘 Swagger /docs</a>
     <a href="/redoc" target="_blank">📗 ReDoc</a>
     <a href="/openapi.json" target="_blank">openapi.json</a>
     <a href="/api/checklist" target="_blank">/api/checklist</a>
+    <a href="/api/dispatch-orders" target="_blank">/api/dispatch-orders</a>
   </div>
 </header>
 <main>
@@ -106,8 +112,27 @@ DASHBOARD_HTML = """<!doctype html>
   </section>
 
   <section>
+    <h2>④ 排车调度（展品 → 同一库房） <span class="tag">每场≤3 车 · 每单≤16 件 · 重量正整数千克 · 载重内带走最多件</span>
+      <button class="ghost refresh" onclick="loadDispatch()">刷新排车</button></h2>
+    <div id="truckFleet"></div>
+    <div style="margin:14px 0;padding:14px;border:1px dashed var(--line);border-radius:10px;background:#fafbff">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+        <input id="dpWarehouse" placeholder="目标库房（如 库房A）" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:13px;min-width:150px"/>
+        <input id="dpDispatcher" placeholder="调度员（可选）" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:13px;min-width:130px"/>
+        <button type="button" onclick="addItemRow()">＋ 添加件号行</button>
+        <button type="button" class="ghost" onclick="fillCandidates()">填入已拆完未装车候选</button>
+        <button type="button" onclick="submitDispatch()">生成排车单</button>
+        <span class="muted" id="dpRowCount">0/16 行</span>
+      </div>
+      <div id="dpItemRows"></div>
+      <p class="muted" style="margin:8px 0 0">每行填件号与实称重量（正整数千克）；车使用本场所有尚未整车确认的登记车（如需指定车号请用 /docs 的 truck_codes）。</p>
+    </div>
+    <div id="dispatchPlans"></div>
+  </section>
+
+  <section>
     <h2>操作日志</h2>
-    <div id="log">ready. 可在本页直接领单 / 报完 / 撤单，或前往 /docs 调试全部接口。\n</div>
+    <div id="log">ready. 可在本页直接领单 / 报完 / 撤单 / 排车与装车确认，或前往 /docs 调试全部接口。\n</div>
   </section>
 </main>
 
@@ -215,8 +240,131 @@ async function cancelOrder(no) {
     log(`撤单成功：${no}，支架资格已恢复`); await loadAll();
   } catch(e) { log(`撤单退回：${e.message}`, false); }
 }
+
+// ---------------- ④ 排车调度 ----------------
+let dpRows = 0;
+function dpRowHtml(code, weight) {
+  return `<div class="item-row" style="display:flex;gap:8px;margin:6px 0;align-items:center">
+    <input class="dp-code" value="${esc(code||'')}" placeholder="件号，如 D-01" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:13px;min-width:180px"/>
+    <input class="dp-weight" type="number" min="1" step="1" value="${weight===undefined||weight===null?'':esc(weight)}" placeholder="实称重量 kg（正整数）" style="padding:6px 10px;border:1px solid var(--line);border-radius:7px;font-size:13px;width:220px"/>
+    <button type="button" class="danger-btn" onclick="this.parentElement.remove(); dpRowCount()">删除</button>
+  </div>`;
+}
+function dpRowCount() {
+  const n = document.querySelectorAll('#dpItemRows .item-row').length;
+  $('dpRowCount').textContent = `${n}/16 行`;
+  return n;
+}
+function addItemRow(code, weight) {
+  if (dpRowCount() >= 16) { log('一张排车单至多 16 个件号', false); return; }
+  const wrap = document.createElement('div');
+  wrap.innerHTML = dpRowHtml(code, weight);
+  $('dpItemRows').appendChild(wrap.firstElementChild);
+  dpRowCount();
+}
+function fillCandidates() {
+  api('GET', '/api/dispatch/candidates').then(ca => {
+    $('dpItemRows').innerHTML = '';
+    (ca.pieces || []).slice(0, 16).forEach(p => addItemRow(p.piece_code, p.last_weighed_weight_kg || ''));
+    log(`已填入 ${Math.min((ca.pieces||[]).length,16)} 个已拆完未装车候选件（重量请按实称核对）`);
+  }).catch(e => log('读取候选件失败：' + e.message, false));
+}
+async function submitDispatch() {
+  const rows = [...document.querySelectorAll('#dpItemRows .item-row')];
+  const items = [];
+  for (const r of rows) {
+    const code = r.querySelector('.dp-code').value.trim();
+    const wRaw = r.querySelector('.dp-weight').value.trim();
+    const w = Number(wRaw);
+    if (!code) { log('存在空件号行，请填写或删除', false); return; }
+    if (!Number.isInteger(w) || w <= 0) { log(`件 ${code} 的实称重量必须是正整数千克`, false); return; }
+    items.push({ piece_code: code, weight_kg: w });
+  }
+  if (!items.length) { log('请至少填写 1 个件号', false); return; }
+  const body = { items, warehouse: $('dpWarehouse').value.trim(), dispatcher: $('dpDispatcher').value.trim() };
+  try {
+    const p = await api('POST', '/api/dispatch-orders', body);
+    const o = p.optimization || {};
+    log(`排车单 ${p.dispatch_no} 已生成：最优带走 ${o.optimal_piece_count} 件（候选 ${o.candidate_count}、准入 ${o.eligible_count}、未排 ${o.unscheduled_count}、不符准入 ${o.ineligible_count}）`);
+    $('dpItemRows').innerHTML = ''; dpRowCount();
+    await loadDispatch(); await loadAll();
+  } catch(e) { log('排车失败：' + e.message, false); }
+}
+function renderFleet(trucks) {
+  $('truckFleet').innerHTML = `<table><thead><tr>
+    <th>车号</th><th>名称</th><th>固定载重上限</th><th>状态</th><th>排车记录</th></tr></thead><tbody>` +
+    trucks.map(t => `<tr>
+      <td><b>${esc(t.code)}</b></td><td>${esc(t.name||'—')}</td>
+      <td>${t.capacity_kg} kg</td>
+      <td>${t.status==='confirmed'
+        ? `<span class="pill ok">已整车确认 ${esc(t.confirmed_by_dispatch_no||'')}</span>`
+        : `<span class="pill">尚未确认</span>`}</td>
+      <td>${(t.planned_dispatch_nos||[]).length ? t.planned_dispatch_nos.map(n=>`<span class="pill active">${esc(n)}</span>`).join('') : '<span class="muted">—</span>'}</td>
+    </tr>`).join('') + `</tbody></table>`;
+}
+function renderPlanDetails(plans) {
+  if (!plans.length) { $('dispatchPlans').innerHTML = '<p class="muted">还没有排车单：登记车辆后在上方填写件号与实称重量即可生成。</p>'; return; }
+  $('dispatchPlans').innerHTML = plans.map(p => {
+    const o = p.optimization || {};
+    const statusPill = p.status==='confirmed' ? '<span class="pill ok">全车已确认</span>'
+      : p.status==='partially_confirmed' ? '<span class="pill warn">部分车已确认</span>'
+      : '<span class="pill active">待装车确认</span>';
+    const trucks = (p.trucks||[]).map(t => `<tr>
+      <td><b>${esc(t.truck_code)}</b><div class="muted">${esc(t.truck_name||'')}</div></td>
+      <td>${t.capacity_kg}kg</td>
+      <td>${t.total_weight_kg}kg / 余 ${t.remaining_kg}kg（${t.item_count} 件）</td>
+      <td>${(t.items||[]).map(i=>`<span class="pill ${i.loaded?'ok':''}">${esc(i.piece_code)}·${i.weight_kg}kg${i.loaded?' ✓':''}</span>`).join('')}</td>
+      <td>${t.status==='confirmed'
+        ? `<span class="pill ok">已确认 ${esc((t.confirmed_at||'').replace('T',' ').slice(0,19))}</span>`
+        : `<button onclick="confirmTruck('${esc(p.dispatch_no)}','${esc(t.truck_code)}')">整车确认</button>`}</td>
+    </tr>`).join('');
+    const unsched = (p.unscheduled_items||[]).map(u => `<li><b>${esc(u.piece_code)}</b>（${u.weight_kg}kg）：${esc(u.reason)}</li>`).join('');
+    const inelig = (p.ineligible_items||[]).map(u => `<li><b>${esc(u.piece_code)}</b>：${esc(u.reason)}</li>`).join('');
+    return `<div style="border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:12px 0;background:#fff">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:8px">
+        <b style="font-size:15px">${esc(p.dispatch_no)}</b> ${statusPill}
+        <span class="muted">库房：${esc(p.warehouse||'—')}｜调度：${esc(p.dispatcher||'—')}｜快照 revision=${p.snapshot_revision}</span>
+        <button class="ghost" style="margin-left:auto" onclick="loadDispatch()">刷新</button>
+      </div>
+      <div class="muted" style="margin-bottom:8px">优化：${esc(o.objective||'')}；候选 ${o.candidate_count}｜准入 ${o.eligible_count}｜<b>最优带走 ${o.optimal_piece_count} 件</b>｜未排 ${o.unscheduled_count}｜不符准入 ${o.ineligible_count}</div>
+      <table><thead><tr><th>车</th><th>上限</th><th>装载</th><th>件（实称重量）</th><th>装车口</th></tr></thead><tbody>${trucks}</tbody></table>
+      ${unsched ? `<details style="margin-top:8px"><summary class="muted" style="cursor:pointer">其余 ${p.unscheduled_items.length} 个准入件为何没排上</summary><ul style="margin:6px 0 0 18px;font-size:12px;color:var(--warn)">${unsched}</ul></details>` : ''}
+      ${inelig ? `<details style="margin-top:6px"><summary class="muted" style="cursor:pointer">${p.ineligible_items.length} 个不符合准入的件</summary><ul style="margin:6px 0 0 18px;font-size:12px;color:var(--muted)">${inelig}</ul></details>` : ''}
+    </div>`;
+  }).join('');
+}
+async function loadDispatch() {
+  try {
+    const [tr, pl] = await Promise.all([
+      api('GET', '/api/trucks'), api('GET', '/api/dispatch-orders'),
+    ]);
+    renderFleet(tr.trucks || []);
+    const nos = (pl.dispatch_orders || []).map(d => d.dispatch_no);
+    const details = await Promise.all(nos.slice(0, 20).map(no =>
+      api('GET', `/api/dispatch-orders/${encodeURIComponent(no)}`).catch(() => null)));
+    renderPlanDetails(details.filter(Boolean));
+  } catch(e) { log('排车面板加载失败：' + e.message, false); }
+}
+async function confirmTruck(no, code) {
+  const worker = prompt(`装车口确认：排车单 ${no} · 车 ${code}\n请输入确认人（可留空）：`, '装车口') || '';
+  try {
+    const r = await api('POST', `/api/dispatch-orders/${encodeURIComponent(no)}/trucks/${encodeURIComponent(code)}/confirm`, { worker });
+    log(`${r.idempotent_replay ? '重报取原结果' : '整车确认成功'}：${no} / ${code}，${r.item_count} 件共 ${r.total_weight_kg}kg`);
+    await loadDispatch(); await loadAll();
+  } catch(e) {
+    let extra = '';
+    if (e.data && e.data.error && e.data.error.details && e.data.error.details.conflicts) {
+      extra = '；冲突：' + e.data.error.details.conflicts.map(c => c.message).join(' | ');
+    }
+    log(`整车确认退回 ${no}/${code}：${e.message}${extra}`, false);
+    await loadDispatch();
+  }
+}
+addItemRow();
 loadAll();
+loadDispatch();
 setInterval(() => { if (!document.hidden) loadAll(); }, 6000);
+setInterval(() => { if (!document.hidden) loadDispatch(); }, 6000);
 </script>
 </body>
 </html>
@@ -269,7 +417,11 @@ def create_app(db_path: str | None = None, seed_demo_flag: bool | None = None) -
             "version": __version__,
             "workflow": ["登记支架与件", "GET /api/checklist 看开拆清单",
                          "POST /api/orders 领单", "POST /api/orders/{no}/complete 报拆完",
-                         "POST /api/orders/{no}/cancel 撤单"],
+                         "POST /api/orders/{no}/cancel 撤单",
+                         "POST /api/trucks 登记至多 3 辆车与载重上限",
+                         "GET /api/dispatch/candidates 看已拆完未装车候选",
+                         "POST /api/dispatch-orders 排车（≤16 件+实称重量，载重内最多件）",
+                         "POST /api/dispatch-orders/{no}/trucks/{truck_code}/confirm 装车口整车确认"],
             "docs": "/docs",
         }
 
@@ -444,6 +596,129 @@ def create_app(db_path: str | None = None, seed_demo_flag: bool | None = None) -
                 confirm_in_place=body.confirm_in_place,
             ),
         )
+
+    # ---------------- 排车调度（去同一库房） ----------------
+
+    @app.get("/api/trucks", tags=["排车调度"],
+             summary="列出本场登记的车辆（含固定载重上限与确认状态）")
+    def get_trucks(db: Database = Depends(get_db)) -> dict[str, Any]:
+        return {"trucks": dispatch.list_trucks(db),
+                "limits": {"max_trucks_per_scene": 3}}
+
+    @app.post("/api/trucks", status_code=201, tags=["排车调度"],
+              summary="登记一辆车：车号 + 固定载重上限（正整数千克）；每场至多 3 辆")
+    def post_truck(payload: TruckIn, db: Database = Depends(get_db)) -> dict[str, Any]:
+        return dispatch.register_truck(db, payload)
+
+    @app.get("/api/trucks/{truck_code}", tags=["排车调度"],
+             summary="查询单车详情及其排车/确认记录")
+    def get_truck(truck_code: str, db: Database = Depends(get_db)) -> dict[str, Any]:
+        return dispatch.get_truck(db, truck_code)
+
+    # 车辆资源的常见命名别名：vehicles / cars。
+    app.add_api_route("/api/vehicles", get_trucks, methods=["GET"], tags=["排车调度"],
+                      summary="列出车辆（/api/trucks 别名）", operation_id="get_vehicles_alias")
+    app.add_api_route("/api/vehicles", post_truck, methods=["POST"], status_code=201,
+                      tags=["排车调度"], summary="登记车辆（/api/trucks 别名）",
+                      operation_id="post_vehicles_alias")
+    app.add_api_route("/api/vehicles/{truck_code}", get_truck, methods=["GET"],
+                      tags=["排车调度"], summary="查询单车（别名）",
+                      operation_id="get_vehicle_alias")
+    app.add_api_route("/api/cars", get_trucks, methods=["GET"], tags=["排车调度"],
+                      summary="列出车辆（cars 别名）", operation_id="get_cars_alias")
+    app.add_api_route("/api/cars", post_truck, methods=["POST"], status_code=201,
+                      tags=["排车调度"], summary="登记车辆（cars 别名）",
+                      operation_id="post_cars_alias")
+
+    @app.get("/api/dispatch/candidates", tags=["排车调度"],
+             summary="可排车候选件：已报拆完且未装车的件（附最近实称重量参考）与车辆")
+    def dispatch_candidates(db: Database = Depends(get_db)) -> dict[str, Any]:
+        return dispatch.candidate_pieces(db)
+
+    @app.post("/api/dispatch-orders", status_code=201, tags=["排车调度"],
+              summary="生成排车单：≤16 个件号+实称重量，只排已拆完未装件，载重内最大化件数")
+    def create_dispatch_order(
+        payload: DispatchCreateIn, db: Database = Depends(get_db)
+    ) -> dict[str, Any]:
+        return dispatch.create_dispatch(db, payload)
+
+    @app.get("/api/dispatch-orders", tags=["排车调度"],
+             summary="列出全部排车单（含各车次确认进度）")
+    def list_dispatch_orders(
+        status: str | None = Query(default=None,
+                                   description="按持久化状态过滤：planned/partially_confirmed/confirmed"),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        return dispatch.list_dispatches(db, status)
+
+    @app.get("/api/dispatch-orders/{dispatch_no}", tags=["排车调度"],
+             summary="查询排车单详情：逐车装载、逐件结局与未排上原因、确认状态")
+    def get_dispatch_order(dispatch_no: str, db: Database = Depends(get_db)) -> dict[str, Any]:
+        return dispatch.get_dispatch(db, dispatch_no)
+
+    @app.post("/api/dispatch-orders/{dispatch_no}/trucks/{truck_code}/confirm",
+              tags=["排车调度"],
+              summary="装车口凭排车单号+车号整车确认（幂等；跨单车/件冲突整车退回）")
+    def confirm_dispatch_truck_path(
+        dispatch_no: str,
+        truck_code: str,
+        payload: TruckConfirmNoteIn | None = Body(default=None),
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        return dispatch.confirm_truck(
+            db, dispatch_no, truck_code,
+            worker=(payload.worker if payload else ""),
+            note=(payload.note if payload else ""),
+        )
+
+    @app.post("/api/dispatch-orders/{dispatch_no}/confirm", tags=["排车调度"],
+              summary="整车确认（车号放在 body.truck_code 的路径别名）")
+    def confirm_dispatch_truck_body_path(
+        dispatch_no: str,
+        payload: DispatchTruckConfirmIn,
+        db: Database = Depends(get_db),
+    ) -> dict[str, Any]:
+        return dispatch.confirm_truck(
+            db, dispatch_no, payload.truck_code,
+            worker=payload.worker, note=payload.note,
+        )
+
+    @app.post("/api/dispatch-confirm", tags=["排车调度"],
+              summary="装车口整车确认（body 带 dispatch_no + truck_code）")
+    def confirm_dispatch_body(
+        body: DispatchConfirmIn, db: Database = Depends(get_db)
+    ) -> dict[str, Any]:
+        return dispatch.confirm_from_body(db, body)
+
+    # 排车资源的常见命名别名与中文路径别名。
+    app.add_api_route("/api/dispatches", create_dispatch_order, methods=["POST"],
+                      status_code=201, tags=["排车调度"],
+                      summary="生成排车单（/api/dispatch-orders 别名）",
+                      operation_id="post_dispatch_alias")
+    app.add_api_route("/api/dispatches", list_dispatch_orders, methods=["GET"],
+                      tags=["排车调度"], summary="列出排车单（别名）",
+                      operation_id="get_dispatches_alias")
+    app.add_api_route("/api/dispatch", create_dispatch_order, methods=["POST"],
+                      status_code=201, tags=["排车调度"],
+                      summary="生成排车单（/api/dispatch-orders 短别名）",
+                      operation_id="post_dispatch_short_alias")
+    app.add_api_route("/api/dispatch", list_dispatch_orders, methods=["GET"],
+                      tags=["排车调度"], summary="列出排车单（短别名）",
+                      operation_id="get_dispatch_short_alias")
+    app.add_api_route("/api/truck-dispatches", create_dispatch_order, methods=["POST"],
+                      status_code=201, tags=["排车调度"],
+                      summary="生成排车单（truck-dispatches 别名）",
+                      operation_id="post_truck_dispatches_alias")
+    app.add_api_route("/api/排车单", create_dispatch_order, methods=["POST"],
+                      status_code=201, tags=["排车调度"],
+                      summary="生成排车单（中文路径别名）",
+                      operation_id="post_chinese_dispatch")
+    app.add_api_route("/api/排车单", list_dispatch_orders, methods=["GET"],
+                      tags=["排车调度"], summary="列出排车单（中文路径别名）",
+                      operation_id="get_chinese_dispatch")
+    app.add_api_route("/api/装车确认", confirm_dispatch_body, methods=["POST"],
+                      tags=["排车调度"], summary="装车口整车确认（中文路径别名）",
+                      operation_id="post_chinese_confirm")
 
     # ---------------- 记录 / 全量状态 / 运维 ----------------
 

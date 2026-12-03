@@ -77,6 +77,76 @@ CREATE TABLE IF NOT EXISTS audit_events (
 );
 CREATE INDEX IF NOT EXISTS ix_audit_action ON audit_events(action);
 
+-- ------------------------------------------------------------------
+-- 排车调度（去同一库房）：每场至多登记 3 辆车，载重上限固定（正整数千克）。
+-- ------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS trucks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    code        TEXT NOT NULL UNIQUE,              -- 车号（装车口凭“排车单号 + 车号”确认）
+    name        TEXT NOT NULL DEFAULT '',
+    capacity_kg INTEGER NOT NULL CHECK (capacity_kg > 0),  -- 固定载重上限
+    note        TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 排车单：一次排车一张；一次请求至多 16 个候选件（件号 + 实称重量）。
+CREATE TABLE IF NOT EXISTS dispatch_orders (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_no       TEXT NOT NULL UNIQUE,        -- DP-YYYYMMDD-####
+    warehouse         TEXT NOT NULL DEFAULT '',     -- 目标库房（本批去同一库房）
+    dispatcher        TEXT NOT NULL DEFAULT '',
+    note              TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'planned',
+                      -- planned 待装车确认 | partially_confirmed 部分车已确认 | confirmed 全车已确认
+    candidate_count   INTEGER NOT NULL DEFAULT 0,
+    eligible_count    INTEGER NOT NULL DEFAULT 0,
+    scheduled_count   INTEGER NOT NULL DEFAULT 0,
+    snapshot_revision INTEGER NOT NULL DEFAULT 0,  -- 算单依据的台账 revision（同一份已入账状态）
+    plan_json         TEXT NOT NULL DEFAULT '{}',  -- 完整排车单（车次装载 + 未排上原因）
+    created_at        TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 排车单上的车次：一张排车单 × 一辆车一行；整车确认以行为单位、事务独立。
+CREATE TABLE IF NOT EXISTS dispatch_trucks (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_id          INTEGER NOT NULL REFERENCES dispatch_orders(id) ON DELETE CASCADE,
+    truck_id             INTEGER NOT NULL REFERENCES trucks(id),
+    truck_code           TEXT NOT NULL,             -- 冗余车号，冲突报文直接可读
+    capacity_kg          INTEGER NOT NULL,          -- 开单时固定载重快照
+    item_count           INTEGER NOT NULL DEFAULT 0,
+    total_weight_kg      INTEGER NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL DEFAULT 'planned',  -- planned | confirmed
+    confirmed_at         TEXT,
+    confirm_worker       TEXT NOT NULL DEFAULT '',
+    confirm_result_json  TEXT NOT NULL DEFAULT '{}',       -- 首次整车确认的原结果（重报取原结果）
+    UNIQUE (dispatch_id, truck_id)
+);
+CREATE INDEX IF NOT EXISTS ix_dispatch_trucks_truck ON dispatch_trucks(truck_id);
+CREATE INDEX IF NOT EXISTS ix_dispatch_trucks_status ON dispatch_trucks(status);
+
+-- 排车单内逐件行：候选件、实称重量、优化结果与未排上原因；确认后 assigned 行 loaded=1。
+CREATE TABLE IF NOT EXISTS dispatch_items (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    dispatch_id       INTEGER NOT NULL REFERENCES dispatch_orders(id) ON DELETE CASCADE,
+    dispatch_truck_id INTEGER REFERENCES dispatch_trucks(id) ON DELETE SET NULL,
+    piece_id          INTEGER REFERENCES pieces(id),  -- 件号在台账不存在时为空（仍在单内说明）
+    piece_code        TEXT NOT NULL,
+    piece_name        TEXT NOT NULL DEFAULT '',
+    weight_kg         INTEGER NOT NULL CHECK (weight_kg > 0),  -- 实称重量（正整数千克）
+    outcome           TEXT NOT NULL DEFAULT 'unscheduled',
+                      -- scheduled 已排入某车 | unscheduled 准入但载重内放不下 | ineligible 不符准入
+    reason_code       TEXT NOT NULL DEFAULT '',
+    reason            TEXT NOT NULL DEFAULT '',
+    assigned_truck_id INTEGER REFERENCES trucks(id),
+    loaded            INTEGER NOT NULL DEFAULT 0,    -- 该车次整车确认后置 1（件已装车）
+    confirmed_at      TEXT,
+    UNIQUE (dispatch_id, piece_code)
+);
+CREATE INDEX IF NOT EXISTS ix_dispatch_items_piece ON dispatch_items(piece_id);
+CREATE INDEX IF NOT EXISTS ix_dispatch_items_loaded ON dispatch_items(loaded);
+CREATE INDEX IF NOT EXISTS ix_dispatch_items_dispatch ON dispatch_items(dispatch_id);
+
 -- 计数器：单号序列与台账版本号（清单 snapshot.revision）。
 CREATE TABLE IF NOT EXISTS counters (
     key   TEXT PRIMARY KEY,
@@ -115,6 +185,10 @@ class Database:
             )
             conn.execute(
                 "INSERT INTO counters(key, value) VALUES ('order_seq', 0) "
+                "ON CONFLICT(key) DO NOTHING"
+            )
+            conn.execute(
+                "INSERT INTO counters(key, value) VALUES ('dispatch_seq', 0) "
                 "ON CONFLICT(key) DO NOTHING"
             )
         finally:
@@ -157,8 +231,13 @@ class Database:
     def reset_all(self) -> None:
         """清空单场全部记录（演示/自测重置用）。"""
         with self.write_tx() as conn:
+            # 先删排车子表（外键指向排车单/车/件），再删主表与既有台账。
             for table in (
                 "audit_events",
+                "dispatch_items",
+                "dispatch_trucks",
+                "dispatch_orders",
+                "trucks",
                 "orders",
                 "piece_stands",
                 "pieces",
@@ -173,5 +252,9 @@ class Database:
             )
             conn.execute(
                 "INSERT INTO counters(key, value) VALUES ('order_seq', 0) "
+                "ON CONFLICT(key) DO UPDATE SET value = 0"
+            )
+            conn.execute(
+                "INSERT INTO counters(key, value) VALUES ('dispatch_seq', 0) "
                 "ON CONFLICT(key) DO UPDATE SET value = 0"
             )
